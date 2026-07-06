@@ -1,0 +1,174 @@
+# Mixtape — Project 5 Submission
+
+## Codebase Map
+
+Mixtape is a Flask + SQLAlchemy JSON API for a social music app. It has no frontend
+and no HTML templates — every route returns JSON. The code is organized into four
+layers that a request passes through in order:
+
+```
+HTTP request → routes/ (web layer) → services/ (business logic) → models.py (data) → SQLite
+```
+
+---
+
+### Top-level files
+
+| File | Responsibility |
+|------|----------------|
+| `app.py` | The application factory. `create_app()` configures the Flask app, points SQLAlchemy at `sqlite:///mixtape.db` (overridable via `DATABASE_URL`), registers the four blueprints under their URL prefixes (`/songs`, `/playlists`, `/users`, `/feed`), and calls `db.create_all()`. `db = SQLAlchemy()` is defined here at module level, which is why every other file imports `db` from `app`. |
+| `models.py` | All persistence. Defines the ORM models and association tables (details below). |
+| `seed_data.py` | A standalone script (`python seed_data.py`) that populates `mixtape.db` with test users, songs, playlists, friendships, and listening events so the API has data to serve. Not imported by the app at runtime. |
+| `requirements.txt` | Dependencies: Flask, Flask-SQLAlchemy, SQLAlchemy, pytest, python-dotenv. |
+| `instance/mixtape.db` | The SQLite database file (created at runtime; gitignored). |
+
+---
+
+### Data model (`models.py`)
+
+Five entity models plus three association tables:
+
+**Entity models**
+- **`User`** — `username`, `email`, plus two denormalized streak fields carried directly
+  on the row: `listening_streak` (int) and `last_listened_at` (datetime). Has a
+  self-referential many-to-many `friends` relationship (via the `friendships` table).
+- **`Song`** — `title`, `artist`, `album`, `genre`, `shared_by` (FK → the user who shared
+  it), `shared_at`, `share_note`. The `shared_by` field is what makes "notify the original
+  sharer" possible.
+- **`Rating`** — a **separate** model (not a column on `Song`): `user_id`, `song_id`,
+  `score` (1–5), with a `UniqueConstraint(user_id, song_id)` so a user can have at most one
+  rating per song. This is why `rate_song()` does an upsert (update if exists, else insert).
+- **`ListeningEvent`** — one row per listen: `user_id`, `song_id`, `listened_at`. This is the
+  raw event log that both the streak logic and the feeds are computed from.
+- **`Notification`** — `user_id` (the recipient), `notification_type` (e.g.
+  `"song_added_to_playlist"`), `body` (human-readable text), `read` (bool), `created_at`.
+- **`Tag`** — `name`; attached to songs many-to-many.
+
+**Association tables**
+- **`friendships`** — user↔user (symmetric friend graph).
+- **`song_tags`** — song↔tag.
+- **`playlist_entries`** — the join table between `Playlist` and `Song`. Notably, it is **not
+  a plain join table**: it carries extra columns — `position` (explicit ordering, so
+  playlist order is deliberate, not insertion order), `added_by`, and `added_at`. This is the
+  key detail that lets playlists be ordered and lets us know who added each song.
+
+Every model has a `to_dict()` method — this is the single serialization boundary. Services
+return `to_dict()` output, and routes hand those dicts straight to `jsonify()`. There is no
+separate schema/serializer layer.
+
+---
+
+### `routes/` — the web layer
+
+Each file is a Flask **Blueprint**, registered in `app.py` with a URL prefix. Routes are
+intentionally thin: they parse the request (`request.get_json()` / `request.args`), do
+shallow presence validation, call exactly one service function, and translate the result (or
+a caught `ValueError`) into a JSON response with a status code. They contain **no business
+logic** and, with one small exception, do not touch the database directly.
+
+| File | Prefix | Endpoints → service call |
+|------|--------|--------------------------|
+| `routes/songs.py` | `/songs` | `GET /search` → `search_songs()`; `GET /<id>` → `get_song()`; `POST /<id>/rate` → `rate_song()`; `POST /<id>/listen` → `record_listening_event()` |
+| `routes/playlists.py` | `/playlists` | `POST /` → `create_playlist()`; `GET /<id>` → `get_playlist()`; `GET /<id>/songs` → `get_playlist_songs()`; `POST /<id>/songs` → `add_to_playlist()` |
+| `routes/users.py` | `/users` | `GET /<id>` (reads `User` directly — the one exception); `GET /<id>/streak` → `get_streak()`; `GET /<id>/notifications` → `get_notifications()`; `POST /notifications/<id>/read` → `mark_as_read()` |
+| `routes/feed.py` | `/feed` | `GET /<id>/listening-now` → `get_friends_listening_now()`; `GET /<id>/activity` → `get_activity_feed()` |
+
+---
+
+### `services/` — the business-logic layer
+
+Plain Python functions with no knowledge of HTTP (no `request`, no `jsonify`). They take
+primitive arguments, query the DB via `db.session`, apply rules, `commit()`, and return
+either model instances or `to_dict()` lists. They signal errors by raising `ValueError`,
+which the routes catch and convert to 400/404 responses. This is also where all the project's
+known bugs live.
+
+| File | Responsibility |
+|------|----------------|
+| `streak_service.py` | `record_listening_event()` logs a `ListeningEvent` and calls `update_listening_streak()`, which compares today's date to `user.last_listened_at` to increment, hold, or reset the streak. `get_streak()` reads the stored value. |
+| `feed_service.py` | `get_friends_listening_now()` returns each friend's most recent listen within a 24h `RECENT_THRESHOLD`, deduplicated to one entry per friend. `get_activity_feed()` returns the most recent N events across all friends (no recency filter). |
+| `search_service.py` | `search_songs()` matches songs by title or artist (`ILIKE`, case-insensitive) and returns them with tags. `get_song()` fetches one song by ID. |
+| `notification_service.py` | `create_notification()` (low-level insert), `add_to_playlist()` (adds a song to a playlist and notifies the sharer), `rate_song()` (upserts a rating), `get_notifications()`, `mark_as_read()`. |
+| `playlist_service.py` | `create_playlist()`, `get_playlist_songs()` (ordered by `playlist_entries.position`), `get_playlist()` (metadata only), `get_user_playlists()`. |
+
+---
+
+### `tests/`
+
+pytest suites that call service functions directly (not through HTTP), which is only possible
+*because* the logic lives in the HTTP-free service layer. Present: `test_streaks.py`,
+`test_search.py`, `test_playlists.py`. Note that `feed_service` and `notification_service`
+have **no test coverage**.
+
+---
+
+## Data flow — adding a song to a playlist triggers a notification
+
+This is the clearest notification-producing flow in the app. It shows a request crossing all
+four layers, and it touches two services (a route's service reaching into another service).
+
+1. **Request.** Client sends `POST /playlists/<playlist_id>/songs` with body
+   `{"song_id": "...", "added_by": "..."}`.
+
+2. **Route** — `add_song()` in `routes/playlists.py`. Parses the JSON, checks that `song_id`
+   and `added_by` are present (else `400`), then calls
+   `add_to_playlist(playlist_id, song_id, added_by)`. It does nothing else.
+
+3. **Service** — `add_to_playlist()` in `notification_service.py`:
+   - Loads the `Song`, the adding `User`, and the `Playlist`; raises `ValueError` (→ caught as
+     `400`) if any is missing.
+   - Appends the song to `playlist.songs` (writes a `playlist_entries` row) and commits.
+   - **The notification trigger:** it compares `song.shared_by` to `added_by_user_id`. If they
+     differ — i.e. someone added *your* shared song — it calls `create_notification()` with
+     `notification_type="song_added_to_playlist"` and a message naming the adder, the song, and
+     the playlist. If you add your own song, no notification is created.
+
+4. **`create_notification()`** inserts a `Notification` row addressed to `song.shared_by` (the
+   recipient) and commits.
+
+5. **Model → DB.** The `Notification(...)` instance becomes a row in `mixtape.db`.
+
+6. **Response.** Back in the route, success returns `{"message": "Song added to playlist"}`
+   with `201`.
+
+7. **Later**, the recipient reads it via `GET /users/<id>/notifications` → `get_notifications()`,
+   which returns their notifications newest-first.
+
+The takeaway: the *notification* is a side effect that lives entirely in the service layer.
+The route that added the song never mentions notifications — it just delegates, and the
+service decides who, if anyone, gets told.
+
+---
+
+## Patterns I noticed
+
+- **Strict route → service → model layering.** Routes are pure HTTP adapters; services are
+  pure logic with no HTTP awareness; models own persistence and serialization. The one place a
+  route reaches the DB directly is `GET /users/<id>` reading a `User` — everywhere else routes
+  go through a service. This is deliberate: it's what lets the tests exercise logic without a
+  running web server.
+
+- **`ValueError` as the cross-layer error channel.** Services never return error codes or
+  `None`-for-missing; they raise `ValueError`, and every route wraps its service call in
+  `try/except ValueError` to produce a 400 or 404. Error handling is uniform because of this
+  convention.
+
+- **`to_dict()` is the only serialization layer.** Every model defines it; services return its
+  output; routes `jsonify()` it. There's no Marshmallow/Pydantic schema — the model *is* the
+  contract.
+
+- **String UUID primary keys everywhere** (`generate_uuid()` default), not autoincrement
+  integers — so IDs are safe to expose in URLs and generate client-side.
+
+- **Denormalized streak fields.** `listening_streak` / `last_listened_at` live on `User` and
+  are updated on write (when a listen is recorded), rather than being recomputed from
+  `ListeningEvent` rows on read. Fast reads, but the stored value can drift from the event log
+  if the update logic is wrong.
+
+- **The join table carries data.** `playlist_entries` having `position`/`added_by`/`added_at`
+  means playlist ordering and authorship are first-class — several features depend on reading
+  that `position` column back in order.
+
+- **Business logic is concentrated in `services/`.** Per the project brief, all known bugs live
+  there; the routes and models are thin enough that a misbehaving endpoint always traces back to
+  its one service function.
