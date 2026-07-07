@@ -232,17 +232,35 @@ same layer the routes call), which is how the test suite exercises them. Chosen 
   `add_to_playlist()` at [line 64-70](services/notification_service.py#L64-L70), which notifies
   `song.shared_by` when the actor isn't the sharer. That same block is missing from `rate_song()`.
 
-### Issue #5 — The last song in a playlist never shows up (`playlist_service.py`)
+### Issue #5 — The last song in a playlist never shows up (`playlist_service.py`) — FIXED
 
 - **How I reproduced it:** read playlist *"Late Night Vibes"* (seeded with 7 entries, positions 1–7)
   two ways and compared:
   - Ground truth from the `playlist_entries` join table: **7** rows, positions `[1,2,3,4,5,6,7]`.
   - `get_playlist_songs(playlist_id)`: returned **6** songs.
-  - Diff: position **7** (*"Free Throws"*) is absent from the returned list.
-- **Observed vs expected:** every playlist consistently returns `n-1` songs; the missing one is always
-  the highest-position (last) entry.
-- **Root cause:** [`playlist_service.py:66`](services/playlist_service.py#L66) — the return statement
-  slices `songs[:-1]`, which drops the final element of the ordered list. Should return all songs.
+  - Diff: position **7** (*"Free Throws"*) absent. Every seeded playlist consistently returned `n-1`
+    songs, always missing the highest-position (last) entry.
+- **How I found the root cause:** traced `GET /playlists/<id>/songs` in
+  [`routes/playlists.py:34`](routes/playlists.py#L34) → `get_playlist_songs()`. The function correctly
+  queries `playlist_entries` joined to `Song`, ordered by `asc(position)` — the SQL was right and my
+  reproduction had already confirmed the join table held all 7 rows. So the loss had to be *after* the
+  query. Reading the final line, the list comprehension iterated `songs[:-1]` instead of `songs`. The
+  `[:-1]` slice is the exact and only place a row is dropped. (No AI needed here — the slice was
+  self-evident once I confirmed the query returned the full set.)
+- **The root cause:** [`playlist_service.py:66`](services/playlist_service.py#L66). The return statement
+  was `return [song.to_dict() for song in songs[:-1]]`. Python's `[:-1]` slice returns everything
+  *except the last element*, so the correctly-ordered result list was truncated by one before
+  serialization — always discarding the highest-`position` song. For a single-song playlist it returned
+  an empty list.
+- **Fix and side-effect check:** changed `songs[:-1]` to `songs` so the full ordered list is returned.
+  **Boundary/side-effect verification:** re-ran against all three seeded playlists → each now returns the
+  full 7 songs **with order preserved** (compared title-by-title against `position` order); empty playlist
+  → 0 songs; single-song playlist → 1 song (the case the old slice would have zeroed out).
+  `pytest tests/test_playlists.py` → **3 passed**. *Side observation:* while checking related code that
+  writes to the same `playlist_entries` table, I found that `notification_service.add_to_playlist()`
+  appends via `playlist.songs.append()` without supplying the NOT-NULL `position` column, so adding a
+  brand-new song raises an `IntegrityError`. That is a separate pre-existing defect (not one of the five
+  listed issues, and unrelated to this slice); I left it untouched to keep this fix targeted.
 
 ### Issue #3 — Attempted, could NOT reproduce (documented, not chosen)
 
