@@ -181,23 +181,39 @@ service decides who, if anyone, gets told.
 before any fix was written.** Reproductions were run by calling the service functions directly (the
 same layer the routes call), which is how the test suite exercises them. Chosen bugs: **#1, #4, #5.**
 
-### Issue #1 — Listening streak keeps resetting (`streak_service.py`)
+### Issue #1 — Listening streak keeps resetting (`streak_service.py`) — FIXED
 
-- **Reported behavior:** a user's streak resets even though they listened on consecutive days.
 - **How I reproduced it:** the reset is calendar-dependent, so I drove `update_listening_streak(user, now)`
   directly with two controlled `now` values, holding everything else equal (a user with
   `listening_streak = 5` who listened exactly one day earlier):
   - **Control —** `last_listened = Mon 2026-07-06`, `now = Tue 2026-07-07` (`days_since = 1`):
     streak went `5 → 6` ✅ (correct increment).
   - **Trigger —** `last_listened = Sat 2026-07-04`, `now = Sun 2026-07-05` (`days_since = 1`):
-    streak went `5 → 1` ❌ (reset).
-- **Observed vs expected:** identical "listened yesterday" input; the only difference is that `now`
-  is a **Sunday**. Expected an increment in both cases per the docstring ("listened yesterday →
-  streak increments by 1").
-- **Root cause:** [`streak_service.py:73`](services/streak_service.py#L73) — the increment branch is
-  gated on `days_since_last == 1 and today.weekday() != 6`. `weekday() == 6` is Sunday, so on Sundays
-  the code falls through to the `else` and resets the streak to 1. The weekday check does not belong
-  in consecutive-day logic at all.
+    streak went `5 → 1` ❌ (reset). Identical "listened yesterday" input; the only difference is
+    that `now` is a **Sunday**.
+- **How I found the root cause:** started at the symptom's entry point — `POST /songs/<id>/listen` in
+  [`routes/songs.py:43`](routes/songs.py#L43) → `record_listening_event()` in
+  [`streak_service.py:14`](services/streak_service.py#L14) → which delegates the streak math to
+  `update_listening_streak()`. Reading that function top-down, the branch structure
+  (`days_since_last == 0` hold / `== 1` increment / else reset) matched the docstring exactly — except
+  the `== 1` branch carried an extra `and today.weekday() != 6` clause with no counterpart in the
+  documented rules. That mismatch between the spec and the code, combined with my reproduction showing
+  the reset happened *only* on Sunday, made me confident this clause was the exact cause. **AI use:** I
+  confirmed with Claude that Python's `datetime.weekday()` returns 6 for Sunday (Mon=0 … Sun=6), which
+  verified `weekday() != 6` is precisely "not Sunday"; I then re-read the line myself to confirm.
+- **The root cause:** [`streak_service.py:73`](services/streak_service.py#L73). Python's
+  `datetime.weekday()` returns `6` for Sunday. The increment branch was written as
+  `elif days_since_last == 1 and today.weekday() != 6:`, so when a user listened yesterday **and today
+  is Sunday**, the `and` short-circuits to `False`, the branch is skipped, and control falls into the
+  `else: user.listening_streak = 1` reset. There is no rule in the streak spec that treats Sundays
+  specially — the weekday clause was spurious, and it silently reset every streak once a week for any
+  user who listened into a Sunday.
+- **Fix and side-effect check:** removed the weekday clause so the branch reads
+  `elif days_since_last == 1:` — a one-line change that makes "listened yesterday" always increment,
+  matching the docstring. **Boundary/side-effect verification:** re-ran the reproduction across all
+  seven weekdays with `days_since = 1` → all now increment `5 → 6` (including Sunday); re-checked the
+  other side of each boundary: `days_since = 0` holds at 5, `days_since = 2` resets to 1, and first-ever
+  listen (`last_listened_at is None`) starts at 1. `pytest tests/test_streaks.py` → **5 passed**.
 
 ### Issue #4 — Notified when a friend adds my song, but not when they rate it (`notification_service.py`)
 
