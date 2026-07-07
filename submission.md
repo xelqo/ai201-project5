@@ -215,22 +215,37 @@ same layer the routes call), which is how the test suite exercises them. Chosen 
   other side of each boundary: `days_since = 0` holds at 5, `days_since = 2` resets to 1, and first-ever
   listen (`last_listened_at is None`) starts at 1. `pytest tests/test_streaks.py` → **5 passed**.
 
-### Issue #4 — Notified when a friend adds my song, but not when they rate it (`notification_service.py`)
+### Issue #4 — Notified when a friend adds my song, but not when they rate it (`notification_service.py`) — FIXED
 
-- **Reported behavior:** rating someone's song produces no notification, while adding it to a
-  playlist does.
 - **How I reproduced it:** using seeded data, picked song *"Golden Hour"* (shared by **darius**) and
   had **nova** (a different user) rate it:
   1. `get_notifications(darius)` → **0** notifications (baseline).
   2. `rate_song(nova, golden_hour, 5)` → returned a valid `Rating(score=5)` (the rating itself saves).
   3. `get_notifications(darius)` → still **0**. New notifications from rating = **0** (expected 1).
   4. **Contrast:** `add_to_playlist(...)` for a song darius shared → darius gains **1** notification.
-- **Observed vs expected:** the rating persists but the sharer is never told. The playlist path proves
-  the notification pattern already exists and works — rating just doesn't use it.
-- **Root cause:** [`notification_service.py:73-110`](services/notification_service.py#L73-L110) —
-  `rate_song()` upserts the `Rating` and commits but never calls `create_notification()`. Compare
-  `add_to_playlist()` at [line 64-70](services/notification_service.py#L64-L70), which notifies
-  `song.shared_by` when the actor isn't the sharer. That same block is missing from `rate_song()`.
+     This proved the notification machinery works; rating simply never invokes it.
+- **How I found the root cause:** traced `POST /songs/<id>/rate` in
+  [`routes/songs.py:29`](routes/songs.py#L29) → `rate_song()` in `notification_service.py`. Read the
+  whole function: it validates the score, loads the song and rater, upserts the `Rating`, commits, and
+  returns — with **no** `create_notification()` call anywhere in the body. Because both the working
+  path (`add_to_playlist`) and the broken path (`rate_song`) live in the *same file*, I put them
+  side by side; `add_to_playlist` ends with an `if song.shared_by != added_by_user_id:` block that
+  calls `create_notification(...)`, and `rate_song` has no equivalent. That structural diff was the
+  confirmation — this isn't a wrong comparison, it's a missing step. **AI use:** I asked Claude to
+  compare the two blocks structurally to confirm the only difference was the absent notification call;
+  I verified by reading both functions myself.
+- **The root cause:** [`notification_service.py:73`](services/notification_service.py#L73). `rate_song()`
+  persisted the rating but never created a `Notification` for the song's sharer. The feature was simply
+  never implemented on the rating path, even though the exact pattern existed in the sibling
+  `add_to_playlist()`. Nothing was mis-computed; a required side effect was missing.
+- **Fix and side-effect check:** after the rating commit, added the same guarded notification block used
+  by `add_to_playlist` — `if song.shared_by != user_id:` then `create_notification(..., "song_rated",
+  "<rater> rated your song '<title>' <n> stars.")`. The `!= user_id` guard mirrors the playlist path so
+  a user rating their **own** song does not self-notify. **Side-effect verification:** (1) friend rates →
+  exactly **1** notification, type `song_rated`, addressed to the sharer, correct body; (2) sharer rates
+  their own song → **0** notifications; (3) the rating upsert still works — re-rating updates the single
+  existing row (score `5 → 2`, still one row) rather than inserting; (4) invalid scores (`9`) still raise
+  `ValueError`. Full suite `pytest tests/` → **13 passed**.
 
 ### Issue #5 — The last song in a playlist never shows up (`playlist_service.py`) — FIXED
 
