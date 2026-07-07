@@ -290,3 +290,29 @@ same layer the routes call), which is how the test suite exercises them. Chosen 
   `outerjoin` *looks* like it would duplicate a multi-tag song, but SQLAlchemy collapses the rows back
   to one per song before returning. The reported symptom cannot be triggered against this code as
   written, so per debugging discipline I set it aside and reproduced Issue #4 instead.
+
+---
+
+## AI Usage
+
+I used Claude Code (Opus 4.8) as an assistant throughout, following a strict "find it myself → ask
+AI to explain → verify by reading" workflow. AI never diagnosed a bug before I had read the relevant
+code and reproduced the behavior.
+
+- **Codebase mapping:** used AI to read the files with me and summarize each layer's responsibility;
+  I cross-checked every claim against the source (e.g. it initially described `Rating` as a column on
+  `Song`, which I corrected after reading `models.py` — there is a dedicated `Rating` model).
+- **Issue #1:** after I had narrowed the reset to a weekday comparison, I asked AI to confirm that
+  Python's `datetime.weekday()` returns `6` for Sunday (Mon=0 … Sun=6). I then re-read
+  `streak_service.py:73` myself to confirm `weekday() != 6` was the gate causing the Sunday reset.
+- **Issue #4:** I asked AI to compare the `rate_song` and `add_to_playlist` blocks structurally and
+  confirm the only material difference was the missing `create_notification()` call; I verified by
+  reading both functions.
+- **Issue #5:** minimal AI involvement — once I confirmed via reproduction that the query returned all
+  7 rows, the `songs[:-1]` slice was self-evidently the truncation point.
+- **Verification:** all reproductions and side-effect checks were run as real Python against the seeded
+  database, not taken on AI's word.
+
+Where AI was *not* reliable and I relied on execution instead: it initially assumed the `outerjoin` in
+`search_service` would duplicate rows (Issue #3). Running the code disproved that — SQLAlchemy's entity
+uniquing prevents it — which is why Issue #3 was dropped rather than "fixed" against a wrong hypothesis.
