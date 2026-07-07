@@ -1,5 +1,48 @@
 # Mixtape — Project 5 Submission
 
+## AI Usage
+
+I worked this project with Claude Code (Opus 4.8) as a navigation-and-explanation assistant, under a
+strict rule: **AI never diagnosed a bug before I had read the relevant code and reproduced the behavior
+myself.** The workflow was always *find it → have AI explain what I found → verify by reading/running*.
+Below is specifically how AI tools were used during codebase navigation and debugging (not just writing
+code):
+
+**During codebase navigation**
+- Used AI to *read the files alongside me and summarize each layer's responsibility* so I could build the
+  codebase map quickly — routes vs. services vs. models, and which route delegates to which service. I
+  cross-checked every claim against the source. One was wrong: AI first described the rating as a column
+  stored directly on `Song`; reading `models.py` showed a **dedicated `Rating` model** with a
+  `UniqueConstraint(user_id, song_id)`. I corrected the map from the source, not the summary.
+- Used AI to *trace call chains top-down* — e.g. "where does `POST /songs/<id>/rate` actually end up?" —
+  which pointed me from `routes/songs.py` into the right service function. I then followed each hop in the
+  code myself rather than trusting the trace.
+
+**During debugging**
+- **Reproduction over assumption.** For every bug I had AI help me write small Python scripts that call the
+  service functions directly against the seeded DB (faster than firing HTTP), then I *ran them and read the
+  actual output*. The reproductions — not AI's reasoning — are what confirmed each bug.
+- **Issue #1 (streak):** once I had narrowed the reset to a weekday comparison, I asked AI to confirm that
+  Python's `datetime.weekday()` returns `6` for Sunday (Mon=0 … Sun=6). I then re-read `streak_service.py`
+  myself to confirm `weekday() != 6` was the exact gate, and proved it by running the update across all
+  seven weekdays.
+- **Issue #4 (rating notification):** I asked AI to *structurally compare* `rate_song` and the working
+  `add_to_playlist` and tell me the difference; it identified the missing `create_notification()` call. I
+  verified by reading both functions and by running a before/after notification count.
+- **Issue #5 (playlist):** minimal AI involvement — after my reproduction showed the query returned all 7
+  rows, the `songs[:-1]` slice was self-evidently the truncation point.
+
+**Where AI was incomplete or pointed the wrong way**
+- On **Issue #3**, AI's initial explanation assumed the `outerjoin(song_tags)` in `search_service` would
+  duplicate multi-tag songs — a plausible-sounding diagnosis. Running the code disproved it: the legacy
+  `db.session.query(Song).all()` API auto-uniquifies ORM entities by primary key, so no duplicates ever
+  surface. This is the clearest example of why I reproduced before fixing — trusting the AI here would have
+  produced a "fix" for a bug that doesn't exist. I dropped #3 and reproduced #4 instead.
+- More generally, AI was reliable for *explaining code I had already located* and for *language/library
+  facts* (`weekday()` semantics, SQLAlchemy uniquing) but unreliable as a first-pass bug locator. Every
+  diagnosis in this submission was confirmed by running code and reading the source, not by accepting an
+  explanation.
+
 ## Codebase Map
 
 Mixtape is a Flask + SQLAlchemy JSON API for a social music app. It has no frontend
@@ -290,29 +333,3 @@ same layer the routes call), which is how the test suite exercises them. Chosen 
   `outerjoin` *looks* like it would duplicate a multi-tag song, but SQLAlchemy collapses the rows back
   to one per song before returning. The reported symptom cannot be triggered against this code as
   written, so per debugging discipline I set it aside and reproduced Issue #4 instead.
-
----
-
-## AI Usage
-
-I used Claude Code (Opus 4.8) as an assistant throughout, following a strict "find it myself → ask
-AI to explain → verify by reading" workflow. AI never diagnosed a bug before I had read the relevant
-code and reproduced the behavior.
-
-- **Codebase mapping:** used AI to read the files with me and summarize each layer's responsibility;
-  I cross-checked every claim against the source (e.g. it initially described `Rating` as a column on
-  `Song`, which I corrected after reading `models.py` — there is a dedicated `Rating` model).
-- **Issue #1:** after I had narrowed the reset to a weekday comparison, I asked AI to confirm that
-  Python's `datetime.weekday()` returns `6` for Sunday (Mon=0 … Sun=6). I then re-read
-  `streak_service.py:73` myself to confirm `weekday() != 6` was the gate causing the Sunday reset.
-- **Issue #4:** I asked AI to compare the `rate_song` and `add_to_playlist` blocks structurally and
-  confirm the only material difference was the missing `create_notification()` call; I verified by
-  reading both functions.
-- **Issue #5:** minimal AI involvement — once I confirmed via reproduction that the query returned all
-  7 rows, the `songs[:-1]` slice was self-evidently the truncation point.
-- **Verification:** all reproductions and side-effect checks were run as real Python against the seeded
-  database, not taken on AI's word.
-
-Where AI was *not* reliable and I relied on execution instead: it initially assumed the `outerjoin` in
-`search_service` would duplicate rows (Issue #3). Running the code disproved that — SQLAlchemy's entity
-uniquing prevents it — which is why Issue #3 was dropped rather than "fixed" against a wrong hypothesis.
