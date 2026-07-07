@@ -172,3 +172,72 @@ service decides who, if anyone, gets told.
 - **Business logic is concentrated in `services/`.** Per the project brief, all known bugs live
   there; the routes and models are thin enough that a misbehaving endpoint always traces back to
   its one service function.
+
+---
+
+## Bug Reproduction & Root Cause Analysis
+
+**Discipline followed: every bug below was reproduced against seeded data (`python seed_data.py`)
+before any fix was written.** Reproductions were run by calling the service functions directly (the
+same layer the routes call), which is how the test suite exercises them. Chosen bugs: **#1, #4, #5.**
+
+### Issue #1 — Listening streak keeps resetting (`streak_service.py`)
+
+- **Reported behavior:** a user's streak resets even though they listened on consecutive days.
+- **How I reproduced it:** the reset is calendar-dependent, so I drove `update_listening_streak(user, now)`
+  directly with two controlled `now` values, holding everything else equal (a user with
+  `listening_streak = 5` who listened exactly one day earlier):
+  - **Control —** `last_listened = Mon 2026-07-06`, `now = Tue 2026-07-07` (`days_since = 1`):
+    streak went `5 → 6` ✅ (correct increment).
+  - **Trigger —** `last_listened = Sat 2026-07-04`, `now = Sun 2026-07-05` (`days_since = 1`):
+    streak went `5 → 1` ❌ (reset).
+- **Observed vs expected:** identical "listened yesterday" input; the only difference is that `now`
+  is a **Sunday**. Expected an increment in both cases per the docstring ("listened yesterday →
+  streak increments by 1").
+- **Root cause:** [`streak_service.py:73`](services/streak_service.py#L73) — the increment branch is
+  gated on `days_since_last == 1 and today.weekday() != 6`. `weekday() == 6` is Sunday, so on Sundays
+  the code falls through to the `else` and resets the streak to 1. The weekday check does not belong
+  in consecutive-day logic at all.
+
+### Issue #4 — Notified when a friend adds my song, but not when they rate it (`notification_service.py`)
+
+- **Reported behavior:** rating someone's song produces no notification, while adding it to a
+  playlist does.
+- **How I reproduced it:** using seeded data, picked song *"Golden Hour"* (shared by **darius**) and
+  had **nova** (a different user) rate it:
+  1. `get_notifications(darius)` → **0** notifications (baseline).
+  2. `rate_song(nova, golden_hour, 5)` → returned a valid `Rating(score=5)` (the rating itself saves).
+  3. `get_notifications(darius)` → still **0**. New notifications from rating = **0** (expected 1).
+  4. **Contrast:** `add_to_playlist(...)` for a song darius shared → darius gains **1** notification.
+- **Observed vs expected:** the rating persists but the sharer is never told. The playlist path proves
+  the notification pattern already exists and works — rating just doesn't use it.
+- **Root cause:** [`notification_service.py:73-110`](services/notification_service.py#L73-L110) —
+  `rate_song()` upserts the `Rating` and commits but never calls `create_notification()`. Compare
+  `add_to_playlist()` at [line 64-70](services/notification_service.py#L64-L70), which notifies
+  `song.shared_by` when the actor isn't the sharer. That same block is missing from `rate_song()`.
+
+### Issue #5 — The last song in a playlist never shows up (`playlist_service.py`)
+
+- **How I reproduced it:** read playlist *"Late Night Vibes"* (seeded with 7 entries, positions 1–7)
+  two ways and compared:
+  - Ground truth from the `playlist_entries` join table: **7** rows, positions `[1,2,3,4,5,6,7]`.
+  - `get_playlist_songs(playlist_id)`: returned **6** songs.
+  - Diff: position **7** (*"Free Throws"*) is absent from the returned list.
+- **Observed vs expected:** every playlist consistently returns `n-1` songs; the missing one is always
+  the highest-position (last) entry.
+- **Root cause:** [`playlist_service.py:66`](services/playlist_service.py#L66) — the return statement
+  slices `songs[:-1]`, which drops the final element of the ordered list. Should return all songs.
+
+### Issue #3 — Attempted, could NOT reproduce (documented, not chosen)
+
+- **How I attempted it:** searched via `search_songs()` across many queries (`"night"`, single letters,
+  `"Crown"`, etc.). The seed data deliberately includes songs with 3 tags (e.g. *"After Hours"*,
+  *"Crown Heights Anthem"*) that should expose join-based duplication.
+- **Result:** **no duplicates in any query.** For `q="night"` the raw `outerjoin(song_tags)` produces
+  **5** rows (because *"After Hours"* has 3 tags), but `db.session.query(Song).all()` returns **3**
+  distinct songs.
+- **Why it doesn't surface:** [`search_service.py:25-35`](services/search_service.py#L25-L35) uses the
+  legacy `db.session.query(Song)` API, which **auto-uniquifies ORM entities by primary key**. The
+  `outerjoin` *looks* like it would duplicate a multi-tag song, but SQLAlchemy collapses the rows back
+  to one per song before returning. The reported symptom cannot be triggered against this code as
+  written, so per debugging discipline I set it aside and reproduced Issue #4 instead.

@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(.venv/bin/python -c \"import flask, flask_sqlalchemy, pytest; print\\('deps OK'\\)\")",
+      "Bash(.venv/bin/python seed_data.py)",
+      "Bash(.venv/bin/python -)"
+    ]
+  }
+}
